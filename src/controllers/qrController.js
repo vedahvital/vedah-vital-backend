@@ -166,40 +166,91 @@ async function updateUsed(req, res) {
 async function exportPdf(req, res) {
   const { ids } = exportSchema.parse(req.body);
   const docs = await QrCodeModel.find({ _id: { $in: ids } }).sort({ createdAt: -1 });
+  if (!docs.length) {
+    return res.status(404).json({ error: 'No matching QR codes found' });
+  }
 
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', 'attachment; filename="qrcodes.pdf"');
 
-  const doc = new PDFDocument({ size: 'A4', margin: 40 });
+  // Use margin: 0 so PDFKit never triggers accidental auto-page-breaks near the bottom edge
+  const doc = new PDFDocument({ size: 'A4', margin: 0 });
   doc.pipe(res);
 
   const siteUrl = (process.env.SITE_URL || 'https://vedahvital.com').replace(/\/+$/, '');
-  const pageWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
-  const qrSize = 160;
-  const cols = 2;
-  const cellWidth = pageWidth / cols;
-  let x = doc.page.margins.left;
-  let y = doc.page.margins.top;
+  const CM_TO_PT = 72 / 2.54;
+
+  // Strict sizing: QR = 1.4cm x 1.4cm; QR + "scan to verify product" <= 2cm x 2cm cell
+  const qrSize = 1.4 * CM_TO_PT;
+  const cellSize = 2.0 * CM_TO_PT;
+  const gap = 0.15 * CM_TO_PT; // 1.5mm gutter between cut cells for easy separation
+  const pitch = cellSize + gap;
+
+  const pageWidth = doc.page.width; // A4: 595.28 pt (21.0 cm)
+  const pageHeight = doc.page.height; // A4: 841.89 pt (29.7 cm)
+  const minMargin = 0.8 * CM_TO_PT; // Safe printer margin (~8mm)
+
+  const cols = Math.floor((pageWidth - 2 * minMargin + gap) / pitch); // 9 columns
+  const rows = Math.floor((pageHeight - 2 * minMargin + gap) / pitch); // 13 rows (117/page)
+  const perPage = cols * rows;
+
+  // Center the grid on the A4 page
+  const gridWidth = cols * cellSize + (cols - 1) * gap;
+  const gridHeight = rows * cellSize + (rows - 1) * gap;
+  const startX = (pageWidth - gridWidth) / 2;
+  const startY = (pageHeight - gridHeight) / 2;
+
+  const label = 'scan to verify product';
+  const labelFontSize = 5;
+  const labelHeight = 6;
+  const qrLabelGap = 2;
+  const contentHeight = qrSize + qrLabelGap + labelHeight;
+  const topOffset = (cellSize - contentHeight) / 2;
 
   for (let i = 0; i < docs.length; i += 1) {
+    if (i > 0 && i % perPage === 0) {
+      doc.addPage({ size: 'A4', margin: 0 });
+    }
+
+    const indexInPage = i % perPage;
+    const col = indexInPage % cols;
+    const row = Math.floor(indexInPage / cols);
+
+    const cellX = startX + col * pitch;
+    const cellY = startY + row * pitch;
+
     const item = docs[i];
     // Encode full verification URL so mobile cameras directly open verification page
     const verifyUrl = `${siteUrl}/verify?batch=${encodeURIComponent(item.code)}&source=qr`;
-    const buf = await QRCode.toBuffer(verifyUrl, { width: qrSize, margin: 1 });
+    // Generate high-res PNG buffer for sharp printing at 1.4cm x 1.4cm
+    const buf = await QRCode.toBuffer(verifyUrl, {
+      width: 300,
+      margin: 1,
+      errorCorrectionLevel: 'M'
+    });
 
-    doc.image(buf, x + (cellWidth - qrSize) / 2, y, { width: qrSize });
-    doc.fontSize(10).text(item.code, x, y + qrSize + 6, { width: cellWidth, align: 'center' });
+    // Subtle dashed cut border marking each 2cm x 2cm sticker boundary
+    doc
+      .save()
+      .lineWidth(0.4)
+      .dash(2, { space: 2 })
+      .strokeColor('#cbd5e1')
+      .rect(cellX, cellY, cellSize, cellSize)
+      .stroke()
+      .restore();
 
-    if ((i + 1) % cols === 0) {
-      x = doc.page.margins.left;
-      y += qrSize + 40;
-      if (y + qrSize + 60 > doc.page.height - doc.page.margins.bottom) {
-        doc.addPage();
-        y = doc.page.margins.top;
-      }
-    } else {
-      x += cellWidth;
-    }
+    const qrX = cellX + (cellSize - qrSize) / 2;
+    const qrY = cellY + topOffset;
+    doc.image(buf, qrX, qrY, { width: qrSize, height: qrSize });
+
+    doc
+      .fillColor('#111827')
+      .font('Helvetica')
+      .fontSize(labelFontSize)
+      .text(label, cellX + 2, qrY + qrSize + qrLabelGap, {
+        width: cellSize - 4,
+        align: 'center'
+      });
   }
 
   doc.end();
